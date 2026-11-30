@@ -4,9 +4,46 @@
 
   var C = window.ReaderCore;
 
-  var LS_TEXT = 'bigreader.text.v1';
+  /*
+   * Storage schema
+   * --------------
+   * v2 (current): every successfully saved manuscript gets its own doc id.
+   *   bigreader.doc.v2             JSON {id, savedAt}: pointer to the LAST
+   *                                successfully saved manuscript — a refresh
+   *                                always reopens exactly this one.
+   *   bigreader.doc.v2.text.<id>   the manuscript body, written ONCE when the
+   *                                manuscript is loaded and never rewritten
+   *                                afterwards (page turns only touch meta).
+   *   bigreader.doc.v2.meta.<id>   JSON {anchor, savedAt}: reading position.
+   *
+   * v1 (legacy archive, kept readable so old builds' saves still resume):
+   *   bigreader.text.v1 / bigreader.anchor.v1
+   *
+   * The font-size preference is unrelated to manuscripts and stays shared:
+   *   bigreader.size.v1
+   */
+  var LS_TEXT_V1 = 'bigreader.text.v1';
+  var LS_ANCHOR_V1 = 'bigreader.anchor.v1';
   var LS_SIZE = 'bigreader.size.v1';
-  var LS_ANCHOR = 'bigreader.anchor.v1';
+  var LS_POINTER_V2 = 'bigreader.doc.v2';
+  var LS_TEXT_PREFIX_V2 = 'bigreader.doc.v2.text.';
+  var LS_META_PREFIX_V2 = 'bigreader.doc.v2.meta.';
+
+  function textKey(id) { return LS_TEXT_PREFIX_V2 + id; }
+  function metaKey(id) { return LS_META_PREFIX_V2 + id; }
+
+  function newDocId() {
+    return 'd' + Date.now().toString(36) + '-' +
+      Math.random().toString(36).slice(2, 10);
+  }
+
+  function isQuotaError(e) {
+    return !!e && (
+      e.name === 'QuotaExceededError' ||
+      e.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+      e.code === 22 || e.code === 1014
+    );
+  }
 
   var state = {
     parsed: null,      // { paras, markers, length }
@@ -16,7 +53,14 @@
     anchor: 0,         // first visible char offset; survives reflow
     size: 32,
     flashNum: null,    // printed page number whose break marker should flash
-    seq: 0             // reflow generation guard
+    seq: 0,            // reflow generation guard
+    // Per-tab manuscript session. `mode` is one of:
+    //   empty     - nothing loaded yet
+    //   v2        - a v2 manuscript saved by THIS tab (id identifies it)
+    //   legacy    - resumed from a v1 archive
+    //   ephemeral - manuscript could not be saved; readable in memory only
+    session: { mode: 'empty', id: null, saved: false, savedAt: 0 },
+    warnKind: null     // currently shown persistent warning, to avoid toast spam
   };
 
   var els = {};
@@ -32,7 +76,103 @@
     t.textContent = msg;
     t.classList.add('show');
     clearTimeout(toast._timer);
-    toast._timer = setTimeout(function () { t.classList.remove('show'); }, 1800);
+    toast._timer = setTimeout(function () { t.classList.remove('show'); }, 2600);
+  }
+
+  /* Persistent badge in the toolbar for storage problems. Idempotent. */
+  function showSaveWarning(kind, msg) {
+    var el = els.saveState;
+    if (state.warnKind !== kind) toast(msg);
+    state.warnKind = kind;
+    el.textContent = msg;
+    el.hidden = false;
+  }
+
+  function hideSaveWarning() {
+    state.warnKind = null;
+    els.saveState.hidden = true;
+    els.saveState.textContent = '';
+  }
+
+  /* ---------- v2 storage helpers ---------- */
+
+  function readPointer() {
+    try {
+      var raw = localStorage.getItem(LS_POINTER_V2);
+      if (!raw) return null;
+      var p = JSON.parse(raw);
+      if (p && typeof p.id === 'string') {
+        return { id: p.id, savedAt: p.savedAt || 0 };
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  /*
+   * Save a brand-new manuscript under a fresh doc id.
+   * The body write is the quota-sensitive step: if it fails the previous
+   * manuscript stays fully intact. Any later failure rolls the partial doc
+   * back, so refresh always restores the previous good save.
+   */
+  function saveNewManuscript(text) {
+    var id = newDocId();
+    var tKey = textKey(id);
+    var mKey = metaKey(id);
+    try {
+      localStorage.setItem(tKey, text); // body written exactly once per load
+    } catch (e) {
+      return { ok: false, quota: isQuotaError(e) };
+    }
+    var now = Date.now();
+    try {
+      localStorage.setItem(mKey, JSON.stringify({ anchor: 0, savedAt: now }));
+      localStorage.setItem(LS_POINTER_V2,
+        JSON.stringify({ id: id, savedAt: now }));
+    } catch (e) {
+      try { localStorage.removeItem(tKey); } catch (e2) {}
+      try { localStorage.removeItem(mKey); } catch (e2) {}
+      return { ok: false, quota: isQuotaError(e) };
+    }
+    // v2 is now authoritative; retire the superseded v1 archive.
+    try { localStorage.removeItem(LS_TEXT_V1); } catch (e) {}
+    try { localStorage.removeItem(LS_ANCHOR_V1); } catch (e) {}
+    return { ok: true, id: id, savedAt: now };
+  }
+
+  /*
+   * Persist the current reading position. Called from render() on every
+   * page turn / reflow. Deliberately writes ONLY the position key:
+   * the manuscript body is never rewritten.
+   *
+   * Ownership rule: a v2 tab updates its doc's meta only while that doc is
+   * still the current pointer. Once another tab saves a newer manuscript,
+   * this tab becomes an "old tab": it keeps paging its own in-memory copy
+   * but its writes are skipped, so it cannot touch the newer manuscript.
+   */
+  function persistProgress() {
+    var sess = state.session;
+    if (sess.mode === 'empty' || sess.mode === 'ephemeral') {
+      return { ok: true, skipped: true };
+    }
+    if (sess.mode === 'legacy') {
+      try {
+        localStorage.setItem(LS_ANCHOR_V1, String(state.anchor));
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, quota: isQuotaError(e) };
+      }
+    }
+    var pointer = readPointer();
+    if (!pointer || pointer.id !== sess.id) {
+      return { ok: true, skipped: true }; // newer manuscript saved elsewhere
+    }
+    try {
+      localStorage.setItem(metaKey(sess.id),
+        JSON.stringify({ anchor: state.anchor, savedAt: sess.savedAt }));
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, quota: isQuotaError(e) };
+    }
   }
 
   /* ---------- hidden ribbon: full text laid out with the real reading typography ---------- */
@@ -235,7 +375,16 @@
 
     els.page.innerHTML = html;
     updateChrome();
-    try { localStorage.setItem(LS_ANCHOR, String(state.anchor)); } catch (e) {}
+
+    // Save position only — never the body — and only while this tab still
+    // owns the current manuscript.
+    var pr = persistProgress();
+    if (!pr.ok) {
+      showSaveWarning(
+        'progress',
+        '阅读进度未能保存（存储空间不足）；稿件本身已保存，刷新可续读'
+      );
+    }
   }
 
   function updateChrome() {
@@ -299,6 +448,14 @@
     scheduleRelayout(); // keeps state.anchor: current page's first char stays on screen
   }
 
+  /*
+   * Load a pasted manuscript.
+   * Every load mints a NEW doc id, so pasting even a byte-identical body
+   * starts a fresh reading session at page one with anchor 0.
+   * On storage failure the manuscript stays fully readable in memory and is
+   * marked unsaved; the previously saved manuscript is left untouched, so a
+   * refresh restores it together with its saved position.
+   */
   function loadText(text) {
     var parsed = C.parseInput(text);
     if (!parsed.paras.length) {
@@ -308,9 +465,78 @@
     state.parsed = parsed;
     state.anchor = 0;
     state.index = 0;
-    try { localStorage.setItem(LS_TEXT, text); } catch (e) {}
+    state.flashNum = null;
+
+    var res = saveNewManuscript(text);
+    if (res.ok) {
+      state.session = {
+        mode: 'v2', id: res.id, saved: true, savedAt: res.savedAt
+      };
+      hideSaveWarning();
+    } else {
+      state.session = {
+        mode: 'ephemeral', id: null, saved: false, savedAt: 0
+      };
+      showSaveWarning(
+        'unsaved',
+        '新稿未能保存（存储空间不足）：当前页仍可阅读，刷新后恢复上一份已保存稿件'
+      );
+    }
     relayout(false);
     return true;
+  }
+
+  /* ---------- boot: reopen the last successfully saved manuscript ---------- */
+
+  function bootRestore() {
+    // 1) v2 pointer: the last successfully saved manuscript wins.
+    var pointer = readPointer();
+    if (pointer) {
+      var text = null;
+      try { text = localStorage.getItem(textKey(pointer.id)); } catch (e) {}
+      if (text != null) {
+        var parsed = C.parseInput(text);
+        if (parsed.paras.length) {
+          var anchor = 0;
+          try {
+            var meta = JSON.parse(
+              localStorage.getItem(metaKey(pointer.id)) || 'null'
+            );
+            if (meta && isFinite(meta.anchor)) anchor = meta.anchor;
+          } catch (e) {}
+          state.session = {
+            mode: 'v2', id: pointer.id, saved: true,
+            savedAt: pointer.savedAt
+          };
+          state.parsed = parsed;
+          state.anchor = Math.min(anchor, parsed.length);
+          $('sourceText').value = text;
+          relayout(true); // resume at the position saved for THIS manuscript
+          return true;
+        }
+      }
+    }
+
+    // 2) Legacy v1 archive: old builds' saves resume exactly as before.
+    try {
+      var legacyText = localStorage.getItem(LS_TEXT_V1);
+      if (legacyText != null) {
+        var legacyParsed = C.parseInput(legacyText);
+        if (legacyParsed.paras.length) {
+          state.session = { mode: 'legacy', id: null, saved: true, savedAt: 0 };
+          state.parsed = legacyParsed;
+          state.anchor = Math.min(
+            parseInt(localStorage.getItem(LS_ANCHOR_V1) || '0', 10) || 0,
+            legacyParsed.length
+          );
+          $('sourceText').value = legacyText;
+          relayout(true);
+          return true;
+        }
+      }
+    } catch (e) {}
+
+    return false;
   }
 
   /* ---------- boot ---------- */
@@ -322,6 +548,7 @@
     els.toast = $('toast');
     els.pos = $('pos');
     els.printedInfo = $('printedInfo');
+    els.saveState = $('saveState');
     els.btnPrev = $('btnPrev');
     els.btnNext = $('btnNext');
 
@@ -368,25 +595,15 @@
     var ro = new ResizeObserver(function () { scheduleRelayout(); });
     ro.observe(els.reader);
 
-    // restore preferences / text
+    // restore font preference, then reopen the last saved manuscript
     try {
       var savedSize = parseInt(localStorage.getItem(LS_SIZE) || '', 10);
       if (savedSize) setSize(savedSize);
-      var savedText = localStorage.getItem(LS_TEXT);
-      if (savedText) {
-        $('sourceText').value = savedText;
-        var parsed = C.parseInput(savedText);
-        if (parsed.paras.length) {
-          state.parsed = parsed;
-          state.anchor = Math.min(parseInt(localStorage.getItem(LS_ANCHOR) || '0', 10) || 0, parsed.length);
-          relayout(true);
-        }
-      } else {
-        updateChrome();
-      }
-    } catch (e) {
-      updateChrome();
-    }
+    } catch (e) {}
+
+    var restored = false;
+    try { restored = bootRestore(); } catch (e) { restored = false; }
+    if (!restored) updateChrome();
 
     // expose for end-to-end tests
     window.__reader = {
@@ -396,6 +613,22 @@
       go: go,
       setSize: setSize,
       relayout: function () { relayout(true); },
+      session: function () {
+        return {
+          mode: state.session.mode,
+          id: state.session.id,
+          saved: state.session.saved
+        };
+      },
+      pointer: readPointer,
+      storageKeys: {
+        LS_POINTER_V2: LS_POINTER_V2,
+        LS_TEXT_PREFIX_V2: LS_TEXT_PREFIX_V2,
+        LS_META_PREFIX_V2: LS_META_PREFIX_V2,
+        LS_TEXT_V1: LS_TEXT_V1,
+        LS_ANCHOR_V1: LS_ANCHOR_V1,
+        LS_SIZE: LS_SIZE
+      },
       core: C
     };
   }

@@ -81,6 +81,16 @@ button.ghost { background: transparent; }
 
 .spacer { flex: 1; }
 
+.save-state {
+  font-size: 13px;
+  color: #8a4b00;
+  background: #ffe6c2;
+  border: 1px solid #e0a96d;
+  padding: 4px 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
 .pos { font-size: 13px; color: var(--muted); white-space: nowrap; }
 .printed-info {
   font-size: 13px;
